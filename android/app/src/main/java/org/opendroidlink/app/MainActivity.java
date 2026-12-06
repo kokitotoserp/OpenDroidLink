@@ -20,6 +20,8 @@ import android.os.PersistableBundle;
 import android.view.View;
 import android.view.WindowInsets;
 import android.widget.Button;
+import android.widget.Spinner;
+import android.widget.ArrayAdapter;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -31,6 +33,8 @@ public class MainActivity extends Activity {
     private TextView state, address, message;
     private Button start, stop, copy, token, share;
     private String lastStatus;
+    private boolean lastRunning;
+    private Spinner qualityMode;
     private final Handler handler=new Handler(Looper.getMainLooper());
     private int dp(float v){return Math.round(v*getResources().getDisplayMetrics().density);}
     private GradientDrawable shape(int color,int radius){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));return d;}
@@ -41,9 +45,9 @@ public class MainActivity extends Activity {
     private String currentUrl(){if(!CaptureService.running)return null;for(String line:CaptureService.status.split("\\n")){if(line.startsWith("http://")||line.startsWith("https://"))return line.trim();}return null;}
     private void copyPrivate(String value,String name){if(value==null||value.isEmpty())return;ClipboardManager cm=getSystemService(ClipboardManager.class);ClipData clip=ClipData.newPlainText(name,value);if(Build.VERSION.SDK_INT>=24){PersistableBundle extras=new PersistableBundle();extras.putBoolean("android.content.extra.IS_SENSITIVE",true);clip.getDescription().setExtras(extras);}cm.setPrimaryClip(clip);Toast.makeText(this,name+" copied. Keep it private.",Toast.LENGTH_SHORT).show();}
     private final Runnable refresh=new Runnable(){public void run(){String value=CaptureService.status;String url=currentUrl();boolean ready=url!=null;boolean running=CaptureService.running;
-        if(!value.equals(lastStatus)){lastStatus=value;address.setText(ready?url:"Connection URL will appear here.");message.setText(ready?"Use this private link in the Windows app. Stop sharing to revoke it.":value);}
+        if(!value.equals(lastStatus)||running!=lastRunning){lastStatus=value;lastRunning=running;address.setText(ready?url:"Connection URL will appear here.");message.setText(ready?"Use this private link in the Windows app. Stop sharing to revoke it.":value);
         state.setText(ready?"●  Sharing active":running?"●  Starting":"○  Not sharing");state.setTextColor(ready?0xff137749:MUTED);
-        copy.setEnabled(ready);token.setEnabled(ready);share.setEnabled(ready);start.setEnabled(!running);stop.setEnabled(running);handler.postDelayed(this,800);}};
+        copy.setEnabled(ready);token.setEnabled(ready);share.setEnabled(ready);start.setEnabled(!running);stop.setEnabled(running);qualityMode.setEnabled(!running); } handler.postDelayed(this,800);}};
     @Override public void onCreate(Bundle saved){super.onCreate(saved);
         getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|(Build.VERSION.SDK_INT>=26?View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR:0));
@@ -52,11 +56,13 @@ public class MainActivity extends Activity {
         if(Build.VERSION.SDK_INT>=35){getWindow().setDecorFitsSystemWindows(false);scroll.setOnApplyWindowInsetsListener((v,insets)->{Insets i=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());v.setPadding(i.left,i.top,i.right,i.bottom);return insets;});}
         ImageView brandIcon=new ImageView(this);brandIcon.setImageResource(R.mipmap.ic_launcher);brandIcon.setContentDescription(getString(R.string.app_name));
         LinearLayout.LayoutParams brandLp=new LinearLayout.LayoutParams(dp(64),dp(64));root.addView(brandIcon,brandLp);
-        add(root,label("OPEN SOURCE  /  PREVIEW 0.4.1",12,BLUE,true),12);
+        add(root,label("OPEN SOURCE  /  PREVIEW 0.4.3",12,BLUE,true),12);
         add(root,label("OpenDroidLink",30,INK,true),8);
         add(root,label("Your Android screen, on your computer.",15,MUTED,false),5);
         LinearLayout session=card();add(root,session,24);add(session,label("01   Screen sharing",18,INK,true),0);
         state=label("○  Not sharing",15,MUTED,true);add(session,state,12);
+        add(session,label("Streaming quality (change before Start)",13,MUTED,true),12);
+        qualityMode=new Spinner(this);ArrayAdapter<String> modes=new ArrayAdapter<>(this,android.R.layout.simple_spinner_item,new String[]{"Smooth — 720 px / 20 FPS max","Detail — 960 px / 15 FPS max","Battery saver — 540 px / 12 FPS max"});modes.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);qualityMode.setAdapter(modes);add(session,qualityMode,6);
         start=button("Start screen sharing",true);add(session,start,16);start.setOnClickListener(v->{if(CaptureService.running)return;MediaProjectionManager m=getSystemService(MediaProjectionManager.class);startActivityForResult(m.createScreenCaptureIntent(),100);});
         stop=button("Stop sharing",false);stop.setEnabled(false);add(session,stop,6);stop.setOnClickListener(v->stopService(new Intent(this,CaptureService.class)));
         LinearLayout conn=card();add(root,conn,16);add(conn,label("02   Connect to Windows",18,INK,true),0);
@@ -71,5 +77,5 @@ public class MainActivity extends Activity {
     }
     @Override protected void onResume(){super.onResume();handler.removeCallbacks(refresh);handler.post(refresh);}
     @Override protected void onPause(){handler.removeCallbacks(refresh);super.onPause();}
-    @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==100&&result==RESULT_OK&&data!=null){Intent s=new Intent(this,CaptureService.class).putExtra("result",result).putExtra("data",data);if(Build.VERSION.SDK_INT>=26)startForegroundService(s);else startService(s);}}
+    @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==100&&result==RESULT_OK&&data!=null){Intent s=new Intent(this,CaptureService.class).putExtra("result",result).putExtra("data",data).putExtra("qualityMode",qualityMode.getSelectedItemPosition());if(Build.VERSION.SDK_INT>=26)startForegroundService(s);else startService(s);}}
 }

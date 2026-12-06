@@ -4,6 +4,7 @@ package main
 import (
 	"bytes"
 	"image"
+	"image/draw"
 	"image/jpeg"
 	"io"
 	"net/http"
@@ -229,7 +230,32 @@ func stream(raw string, stop chan struct{}) {
 	}
 	call(u, "PostMessageW", wnd, 0x8003, 1, 0)
 	setStatus("Video connected. Connect USB to control the phone.")
-	buf := make([]byte, 32768)
+	// Decode only the newest complete frame if the CPU falls behind.
+	frames := make(chan []byte, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			case frame, ok := <-frames:
+				if !ok {
+					return
+				}
+				cfg, er := jpeg.DecodeConfig(bytes.NewReader(frame))
+				if er != nil || cfg.Width < 1 || cfg.Height < 1 || cfg.Width > 4096 || cfg.Height > 4096 {
+					continue
+				}
+				img, er := jpeg.Decode(bytes.NewReader(frame))
+				if er == nil {
+					show(img, stop)
+				}
+			}
+		}
+	}()
+	defer func() { close(frames); <-done }()
+	buf := make([]byte, 65536)
 	var pending []byte
 	for {
 		n, err := res.Body.Read(buf)
@@ -253,15 +279,19 @@ func stream(raw string, stop chan struct{}) {
 					break
 				}
 				b += 4
-				frame := pending[:b]
+				frame := append([]byte(nil), pending[:b]...)
 				pending = pending[b:]
-				cfg, er := jpeg.DecodeConfig(bytes.NewReader(frame))
-				if er != nil || cfg.Width < 1 || cfg.Height < 1 || cfg.Width > 4096 || cfg.Height > 4096 {
-					continue
-				}
-				img, er := jpeg.Decode(bytes.NewReader(frame))
-				if er == nil {
-					show(img, stop)
+				select {
+				case frames <- frame:
+				default:
+					select {
+					case <-frames:
+					default:
+					}
+					select {
+					case frames <- frame:
+					default:
+					}
 				}
 			}
 		}
@@ -276,15 +306,13 @@ func stream(raw string, stop chan struct{}) {
 func show(img image.Image, stop chan struct{}) {
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
-	out := make([]byte, w*h*4)
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			r, g, b1, _ := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
-			i := (y*w + x) * 4
-			out[i] = byte(b1 >> 8)
-			out[i+1] = byte(g >> 8)
-			out[i+2] = byte(r >> 8)
-		}
+	// draw.Draw has an optimized YCbCr conversion for JPEG images.
+	// Convert RGBA to the BGRA byte order required by Win32 DIBs.
+	rgba := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.Draw(rgba, rgba.Bounds(), img, b.Min, draw.Src)
+	out := rgba.Pix
+	for i := 0; i < len(out); i += 4 {
+		out[i], out[i+2] = out[i+2], out[i]
 	}
 	mu.Lock()
 	if videoStop != stop {
@@ -323,8 +351,9 @@ func paintWindow(h uintptr) {
 		}
 		if w > 0 && hh > 0 {
 			info := bitmap{Size: 40, Width: int32(fw), Height: -int32(fh), Planes: 1, Bits: 32}
-			// COLORONCOLOR is faster than HALFTONE for live video.
-			call(g, "SetStretchBltMode", backDC, 3)
+			// HALFTONE improves text legibility when the viewer is scaled.
+			call(g, "SetStretchBltMode", backDC, 4)
+			call(g, "SetBrushOrgEx", backDC, 0, 0, 0)
 			call(g, "StretchDIBits", backDC, uintptr((vw-w)/2), uintptr((vh-hh)/2), uintptr(w), uintptr(hh), 0, 0, uintptr(fw), uintptr(fh), uintptr(unsafe.Pointer(&pix[0])), p(&info), 0, 0x00CC0020)
 			runtime.KeepAlive(pix)
 		}
@@ -963,7 +992,7 @@ func main() {
 	class := s("OpenDroidLinkNative")
 	c := wc{Proc: syscall.NewCallback(proc), Instance: inst, Cursor: call(u, "LoadCursorW", 0, 32512), Bg: 16, Name: class}
 	call(u, "RegisterClassW", p(&c))
-	wnd = call(u, "CreateWindowExW", 0, class, s("OpenDroidLink 0.4.2 Preview"), 0xcf0000|0x02000000, 60, 40, 1080, 800, 0, 0, inst, 0)
+	wnd = call(u, "CreateWindowExW", 0, class, s("OpenDroidLink 0.4.3 Preview"), 0xcf0000|0x02000000, 60, 40, 1080, 800, 0, 0, inst, 0)
 	control("STATIC", "OpenDroidLink", 0, 0, 0, 1, 1, 201)
 	control("STATIC", videoState+"   |   "+usbState, 0, 0, 0, 1, 1, 202)
 	control("STATIC", "01   Screen sharing", 0, 0, 0, 1, 1, 203)
