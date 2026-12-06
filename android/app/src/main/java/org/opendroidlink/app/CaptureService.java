@@ -75,7 +75,16 @@ public class CaptureService extends Service {
             captureThread=new HandlerThread("ScreenCapture",android.os.Process.THREAD_PRIORITY_BACKGROUND);captureThread.start();handler=new Handler(captureThread.getLooper());
             DisplayMetrics m=new DisplayMetrics();getSystemService(WindowManager.class).getDefaultDisplay().getRealMetrics(m);density=m.densityDpi;
             float scale=Math.min(1f,(float)maxEdge/Math.max(m.widthPixels,m.heightPixels));width=Math.max(1,Math.round(m.widthPixels*scale));height=Math.max(1,Math.round(m.heightPixels*scale));
-            projection.registerCallback(new MediaProjection.Callback(){@Override public void onStop(){if(!closing)stopSelf();}@Override public void onCapturedContentResize(int w,int h){if(!active||w<1||h<1)return;float s=Math.min(1f,(float)maxEdge/Math.max(w,h));int nw=Math.max(1,Math.round(w*s)),nh=Math.max(1,Math.round(h*s));if(nw==width&&nh==height)return;try{replaceReader(nw,nh);}catch(Exception e){stopSelf();}}},handler);
+            projection.registerCallback(new MediaProjection.Callback(){@Override public void onStop(){if(!closing)stopSelf();}@Override public void onCapturedContentVisibilityChanged(boolean visible){
+                // A hidden capture is not a live full-screen view. End the session
+                // rather than silently serving a stale image to the computer.
+                if(!visible && active && !closing){
+                    status="Sharing stopped: captured content is no longer visible. Start again and select the entire screen.";
+                    active=false;
+                    stopSelf();
+                }
+            }
+            @Override public void onCapturedContentResize(int w,int h){if(!active||w<1||h<1)return;float s=Math.min(1f,(float)maxEdge/Math.max(w,h));int nw=Math.max(1,Math.round(w*s)),nh=Math.max(1,Math.round(h*s));if(nw==width&&nh==height)return;try{replaceReader(nw,nh);}catch(Exception e){stopSelf();}}},handler);
             reader=createReader(width,height);display=projection.createVirtualDisplay("OpenDroidLink",width,height,density,DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,reader.getSurface(),null,handler);
             active=true;running=true;status="Sharing on trusted Wi-Fi. Enter this URL in Windows:\nhttp://"+ip.getHostAddress()+":8080/stream.mjpeg?token="+token+"\n\nStop sharing to revoke this session.";
             handler.post(captureTick);
@@ -147,5 +156,5 @@ public class CaptureService extends Service {
     private void releaseCapture(){if(display!=null){display.release();display=null;}if(reader!=null){reader.close();reader=null;}releaseBitmaps();if(projection!=null){projection.stop();projection=null;}if(captureThread!=null)captureThread.quitSafely();}
     @Override public void onDestroy(){closing=true;active=false;running=false;frame=null;synchronized(frameSignal){frameSignal.notifyAll();}try{if(server!=null)server.close();}catch(Exception ignored){}for(Socket s:clients)try{s.close();}catch(Exception ignored){}workers.shutdownNow();
         if(handler!=null){handler.removeCallbacks(captureTick);handler.postAtFrontOfQueue(this::releaseCapture);}else releaseCapture();
-        if(!status.startsWith("Could not start"))status="Not sharing. Previous link is revoked.";stopForeground(true);super.onDestroy();}
+        if(!status.startsWith("Could not start")&&!status.startsWith("Sharing stopped:"))status="Not sharing. Previous link is revoked.";stopForeground(true);super.onDestroy();}
 }

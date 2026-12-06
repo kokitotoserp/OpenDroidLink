@@ -11,6 +11,7 @@ import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.projection.MediaProjectionManager;
+import android.media.projection.MediaProjectionConfig;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -56,14 +57,17 @@ public class MainActivity extends Activity {
         if(Build.VERSION.SDK_INT>=35){getWindow().setDecorFitsSystemWindows(false);scroll.setOnApplyWindowInsetsListener((v,insets)->{Insets i=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());v.setPadding(i.left,i.top,i.right,i.bottom);return insets;});}
         ImageView brandIcon=new ImageView(this);brandIcon.setImageResource(R.mipmap.ic_launcher);brandIcon.setContentDescription(getString(R.string.app_name));
         LinearLayout.LayoutParams brandLp=new LinearLayout.LayoutParams(dp(64),dp(64));root.addView(brandIcon,brandLp);
-        add(root,label("OPEN SOURCE  /  PREVIEW 0.4.3",12,BLUE,true),12);
+        add(root,label("OPEN SOURCE  /  PREVIEW 0.4.5",12,BLUE,true),12);
         add(root,label("OpenDroidLink",30,INK,true),8);
         add(root,label("Your Android screen, on your computer.",15,MUTED,false),5);
         LinearLayout session=card();add(root,session,24);add(session,label("01   Screen sharing",18,INK,true),0);
         state=label("○  Not sharing",15,MUTED,true);add(session,state,12);
-        add(session,label("Streaming quality (change before Start)",13,MUTED,true),12);
+        add(session,label("Full screen sharing • Quality (before Start)",13,MUTED,true),12);
         qualityMode=new Spinner(this);ArrayAdapter<String> modes=new ArrayAdapter<>(this,android.R.layout.simple_spinner_item,new String[]{"Smooth — 720 px / 20 FPS max","Detail — 960 px / 15 FPS max","Battery saver — 540 px / 12 FPS max"});modes.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);qualityMode.setAdapter(modes);add(session,qualityMode,6);
-        start=button("Start screen sharing",true);add(session,start,16);start.setOnClickListener(v->{if(CaptureService.running)return;MediaProjectionManager m=getSystemService(MediaProjectionManager.class);startActivityForResult(m.createScreenCaptureIntent(),100);});
+        start=button("Start screen sharing",true);add(session,start,16);start.setOnClickListener(v->{if(CaptureService.running)return;MediaProjectionManager m=getSystemService(MediaProjectionManager.class);Intent consent = Build.VERSION.SDK_INT >= 34
+                ? m.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+                : m.createScreenCaptureIntent();
+            startActivityForResult(consent,100);});
         stop=button("Stop sharing",false);stop.setEnabled(false);add(session,stop,6);stop.setOnClickListener(v->stopService(new Intent(this,CaptureService.class)));
         LinearLayout conn=card();add(root,conn,16);add(conn,label("02   Connect to Windows",18,INK,true),0);
         add(conn,label("Private connection URL",13,MUTED,true),12);address=label("Connection URL will appear here.",14,INK,false);address.setTypeface(Typeface.MONOSPACE);address.setTextIsSelectable(true);address.setPadding(dp(12),dp(12),dp(12),dp(12));address.setBackground(shape(0xffedf2f8,10));add(conn,address,8);
