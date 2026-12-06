@@ -43,6 +43,9 @@ var (
 	pasting                          bool
 	cancelPaste                      bool
 	mouseEnabled                     bool
+	touchEnabled                     bool
+	touchDown                        bool
+	touchX, touchY                   uint16
 	tracking                         bool
 	statusMu                         sync.Mutex
 	statusText                       string
@@ -80,7 +83,6 @@ func p(v any) uintptr {
 	panic("pointer")
 }
 
-type rect struct{ L, T, R, B int32 }
 type point struct{ X, Y int32 }
 type msg struct {
 	H       uintptr
@@ -343,18 +345,14 @@ func paintWindow(h uintptr) {
 	local := rect{0, 0, int32(vw), int32(vh)}
 	call(u, "FillRect", backDC, p(&local), call(g, "GetStockObject", 4))
 	if fw > 0 && fh > 0 && len(pix) >= fw*fh*4 {
-		w, hh := vw, vh
-		if w*fh > hh*fw {
-			w = hh * fw / fh
-		} else {
-			hh = w * fh / fw
-		}
+		fit := imageRect(local, fw, fh)
+		w, hh := int(fit.R-fit.L), int(fit.B-fit.T)
 		if w > 0 && hh > 0 {
 			info := bitmap{Size: 40, Width: int32(fw), Height: -int32(fh), Planes: 1, Bits: 32}
 			// HALFTONE improves text legibility when the viewer is scaled.
 			call(g, "SetStretchBltMode", backDC, 4)
 			call(g, "SetBrushOrgEx", backDC, 0, 0, 0)
-			call(g, "StretchDIBits", backDC, uintptr((vw-w)/2), uintptr((vh-hh)/2), uintptr(w), uintptr(hh), 0, 0, uintptr(fw), uintptr(fh), uintptr(unsafe.Pointer(&pix[0])), p(&info), 0, 0x00CC0020)
+			call(g, "StretchDIBits", backDC, uintptr(fit.L), uintptr(fit.T), uintptr(w), uintptr(hh), 0, 0, uintptr(fw), uintptr(fh), uintptr(unsafe.Pointer(&pix[0])), p(&info), 0, 0x00CC0020)
 			runtime.KeepAlive(pix)
 		}
 	}
@@ -362,6 +360,7 @@ func paintWindow(h uintptr) {
 	call(g, "BitBlt", dc, uintptr(rr.L), uintptr(rr.T), uintptr(vw), uintptr(vh), backDC, 0, 0, 0x00CC0020)
 }
 func toggleVideo() {
+	releaseTouch()
 	mu.Lock()
 	if videoStop != nil {
 		close(videoStop)
@@ -406,7 +405,13 @@ func usbAction(scan bool) {
 	}
 	if device != nil {
 		if !scan {
-			device.close()
+			if touchDown {
+				send(2, touchReport(touchX, touchY, false))
+				touchDown = false
+			}
+			if device != nil {
+				device.close()
+			}
 			device = nil
 			keyset = map[byte]bool{}
 			mods = 0
@@ -421,7 +426,14 @@ func usbAction(scan bool) {
 	}
 	busy = true
 	mu.Unlock()
-	mouseEnabled = call(u, "SendMessageW", buttons[6], 0xF0, 0, 0) == 1
+	mode := int(call(u, "SendMessageW", buttons[6], 0x147, 0, 0)) // CB_GETCURSEL
+	if mode < inputKeyboard || mode > inputTouch {
+		mode = inputKeyboard
+	}
+	if !scan {
+		mouseEnabled = mode == inputRelative
+		touchEnabled = mode == inputTouch
+	}
 	dll := refreshDLL()
 	serial := selectedUSB(text(edits[1]))
 	go func() {
@@ -430,7 +442,7 @@ func usbAction(scan bool) {
 			setStatus("Missing libusb-1.0.dll beside OpenDroidLink.exe.")
 			return
 		}
-		d, ls, e := openUSB(dll, serial, scan, mouseEnabled)
+		d, ls, e := openUSB(dll, serial, scan, mode)
 		if e != nil {
 			setStatus(e.Error())
 			return
@@ -446,7 +458,11 @@ func usbAction(scan bool) {
 		device = d
 		mu.Unlock()
 		call(u, "PostMessageW", wnd, 0x8004, 1, 0)
-		setStatus("USB connected. Click viewer. Ctrl+V types PC text (US layout).")
+		if mode == inputTouch {
+			setStatus("USB connected: Direct touch (experimental). Test on phone home screen.")
+		} else {
+			setStatus("USB connected. Click viewer. Ctrl+V types PC text (US layout).")
+		}
 	}()
 }
 
@@ -600,6 +616,10 @@ func paste() {
 }
 func key(v uintptr, down bool) {
 	if v == 119 && down {
+		if touchEnabled {
+			releaseTouch()
+			return
+		}
 		mu.Lock()
 		mouseButtons = 0
 		send(2, []byte{0, 0, 0, 0})
@@ -666,7 +686,64 @@ func clamp(v int) byte {
 	}
 	return byte(int8(v))
 }
+
+// Release outside the mutex: ReleaseCapture may synchronously dispatch a message.
+func releaseTouch() {
+	if !touchEnabled || !touchDown {
+		return
+	}
+	touchDown = false
+	mu.Lock()
+	send(2, touchReport(touchX, touchY, false))
+	mu.Unlock()
+	call(u, "ReleaseCapture")
+}
+func directMouse(m uint32, l uintptr) {
+	x, y := int(int16(l)), int(int16(l>>16))
+	if m != 0x201 && m != 0x202 && m != 0x200 {
+		return
+	}
+	if m == 0x202 {
+		releaseTouch()
+		return
+	}
+	if m == 0x200 && !touchDown {
+		return
+	}
+	mu.Lock()
+	fw, fh := iw, ih
+	ready := device != nil && len(pixels) > 0
+	mu.Unlock()
+	if !ready {
+		releaseTouch()
+		return
+	}
+	tx, ty, ok := touchCoords(imageRect(viewer, fw, fh), x, y, touchDown)
+	if !ok {
+		return
+	}
+	if m == 0x201 {
+		call(u, "SetFocus", wnd)
+		call(u, "SetCapture", wnd)
+		touchDown = true
+	}
+	if m == 0x200 && tx == touchX && ty == touchY {
+		return
+	}
+	touchX, touchY = tx, ty
+	mu.Lock()
+	send(2, touchReport(tx, ty, true))
+	lost := device == nil
+	mu.Unlock()
+	if lost {
+		releaseTouch()
+	}
+}
 func mouse(m uint32, l uintptr, w uintptr) {
+	if touchEnabled {
+		directMouse(m, l)
+		return
+	}
 	x, y := int(int16(l)), int(int16(l>>16))
 	if m == 0x20a {
 		pt := point{int32(x), int32(y)}
@@ -758,6 +835,10 @@ func proc(h uintptr, m uint32, w, l uintptr) uintptr {
 		invalidate()
 		return 0
 	case 0x8004:
+		call(u, "EnableWindow", buttons[6], uintptr(1-w))
+		if w == 0 {
+			releaseTouch()
+		}
 		if w == 1 {
 			usbState = "USB: connected"
 		} else {
@@ -802,6 +883,7 @@ func proc(h uintptr, m uint32, w, l uintptr) uintptr {
 		call(u, "SetWindowTextW", status, s(v))
 		return 0
 	case 0x0005:
+		releaseTouch()
 		if status != 0 {
 			layout()
 		}
@@ -823,16 +905,19 @@ func proc(h uintptr, m uint32, w, l uintptr) uintptr {
 		case 112:
 			call(u, "SetWindowTextW", edits[0], s(strings.TrimSpace(clipboard())))
 		case 113:
+			releaseTouch()
 			phoneRight = !phoneRight
 			layout()
 			call(u, "InvalidateRect", wnd, 0, 1)
 		case 114:
+			releaseTouch()
 			if viewerPercent > 30 {
 				viewerPercent -= 6
 			}
 			layout()
 			call(u, "InvalidateRect", wnd, 0, 1)
 		case 115:
+			releaseTouch()
 			if viewerPercent < 66 {
 				viewerPercent += 6
 			}
@@ -843,6 +928,7 @@ func proc(h uintptr, m uint32, w, l uintptr) uintptr {
 		case 102:
 			usbAction(true)
 		case 103:
+			releaseTouch()
 			usbAction(false)
 		case 104:
 			paste()
@@ -853,7 +939,7 @@ func proc(h uintptr, m uint32, w, l uintptr) uintptr {
 			cancelPaste = true
 			mu.Unlock()
 		case 106:
-			call(u, "MessageBoxW", wnd, s("Use the screen URL shown on Android. USB: use WinUSB driver where needed. Put libusb-1.0.dll beside this EXE. Select your phone only. Scan USB, then choose your phone from the dropdown (or enter exact serial or VID:PID). Use Move left/right and +/- to adjust viewer. Mouse is optional, relative (not absolute). F8 releases capture. Paste is ASCII US layout."), s("OpenDroidLink help"), 0)
+			call(u, "MessageBoxW", wnd, s("Use the screen URL shown on Android. USB: use WinUSB driver where needed. Put libusb-1.0.dll beside this EXE. Select your phone only. Scan USB, then choose your phone from the dropdown (or enter exact serial or VID:PID). Use Move left/right and +/- to adjust viewer. Choose Keyboard only, Relative mouse, or Direct touch (experimental), before connecting USB. Direct touch supports single taps and drag if Android maps the external HID touchscreen to its display. Click inside the image, not the black border. F8 releases capture. Paste is ASCII US layout."), s("OpenDroidLink help"), 0)
 		}
 		return 0
 	case 0x100, 0x104:
@@ -862,7 +948,13 @@ func proc(h uintptr, m uint32, w, l uintptr) uintptr {
 	case 0x101, 0x105:
 		key(w, false)
 		return 0
+	case 0x001f, 0x0215: // cancel mode / capture changed
+		if touchEnabled && touchDown {
+			releaseTouch()
+		}
+		return 0
 	case 0x0008:
+		releaseTouch()
 		mu.Lock()
 		mods = 0
 		keyset = map[byte]bool{}
@@ -870,12 +962,15 @@ func proc(h uintptr, m uint32, w, l uintptr) uintptr {
 		tracking = false
 		cancelPaste = true
 		keyboard()
-		send(2, []byte{0, 0, 0, 0})
+		if mouseEnabled {
+			send(2, []byte{0, 0, 0, 0})
+		}
 		mu.Unlock()
 	case 0x200, 0x201, 0x202, 0x204, 0x205, 0x207, 0x208, 0x20a:
 		mouse(m, l, w)
 		return 0
 	case 0x0002:
+		releaseTouch()
 		freeBackBuffer()
 		call(u, "PostQuitMessage", 0)
 		return 0
@@ -964,7 +1059,7 @@ func layout() {
 	move(109, cx, 323, cw, 240)
 	move(102, cx, 359, half, 30)
 	move(110, cx+half+8, 359, cw-half-8, 30)
-	move(107, cx, 397, cw, 26)
+	move(107, cx, 397, cw, 130)
 	move(103, cx, 429, cw, 34)
 	move(209, cx, 468, cw, 24)
 	move(210, cx, 502, cw, 24)
@@ -992,7 +1087,7 @@ func main() {
 	class := s("OpenDroidLinkNative")
 	c := wc{Proc: syscall.NewCallback(proc), Instance: inst, Cursor: call(u, "LoadCursorW", 0, 32512), Bg: 16, Name: class}
 	call(u, "RegisterClassW", p(&c))
-	wnd = call(u, "CreateWindowExW", 0, class, s("OpenDroidLink 0.4.3 Preview"), 0xcf0000|0x02000000, 60, 40, 1080, 800, 0, 0, inst, 0)
+	wnd = call(u, "CreateWindowExW", 0, class, s("OpenDroidLink 0.4.4 Touch Preview"), 0xcf0000|0x02000000, 60, 40, 1080, 800, 0, 0, inst, 0)
 	control("STATIC", "OpenDroidLink", 0, 0, 0, 1, 1, 201)
 	control("STATIC", videoState+"   |   "+usbState, 0, 0, 0, 1, 1, 202)
 	control("STATIC", "01   Screen sharing", 0, 0, 0, 1, 1, 203)
@@ -1006,7 +1101,11 @@ func main() {
 	edits[1] = control("COMBOBOX", "", 0x200000|0x10000|0x40|2, 0, 0, 1, 240, 109)
 	buttons[1] = control("BUTTON", "Scan USB", 0, 0, 0, 1, 1, 102)
 	control("BUTTON", "Copy serial / ID", 0, 0, 0, 1, 1, 110)
-	buttons[6] = control("BUTTON", "Enable relative USB mouse", 3, 0, 0, 1, 1, 107)
+	buttons[6] = control("COMBOBOX", "", 0x200000|0x10000|0x40|3, 0, 0, 1, 130, 107)
+	for _, label := range []string{"Keyboard only", "Relative USB mouse", "Direct touch (experimental)"} {
+		call(u, "SendMessageW", buttons[6], 0x143, 0, s(label))
+	}
+	call(u, "SendMessageW", buttons[6], 0x14E, 0, 0)
 	buttons[2] = control("BUTTON", "Connect / disconnect USB", 0, 0, 0, 1, 1, 103)
 	control("STATIC", "", 0, 0, 0, 1, 1, 209)
 	control("STATIC", "03   Keyboard & clipboard", 0, 0, 0, 1, 1, 210)

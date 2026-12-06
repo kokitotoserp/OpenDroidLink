@@ -82,7 +82,7 @@ func (d *USB) close() {
 		d.dll = nil
 	}
 }
-func openUSB(path, serial string, scan, mouse bool) (*USB, []string, error) {
+func openUSB(path, serial string, scan bool, mode int) (*USB, []string, error) {
 	dll, e := syscall.LoadDLL(path)
 	if e != nil {
 		return nil, nil, e
@@ -141,8 +141,11 @@ func openUSB(path, serial string, scan, mouse bool) (*USB, []string, error) {
 		return nil, ls, fmt.Errorf("AOA 2.0 unavailable: %v", e)
 	}
 	for i, h := range []string{"05010906A101050719E029E71500250175019508810295017508810195057501050819012905910295017503910195067508150025650507190029658100C0", "05010902A1010901A1000509190129031500250195037501810295017505810105010930093109381581257F750895038106C0C0"} {
-		if i == 1 && !mouse {
+		if i == 1 && mode == inputKeyboard {
 			break
+		}
+		if i == 1 && mode == inputTouch {
+			h = touchDescriptor
 		}
 		b, _ := hex.DecodeString(h)
 		id := i + 1
