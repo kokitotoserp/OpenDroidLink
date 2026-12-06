@@ -19,31 +19,39 @@ import (
 )
 
 var (
-	u            = syscall.NewLazyDLL("user32.dll")
-	g            = syscall.NewLazyDLL("gdi32.dll")
-	k            = syscall.NewLazyDLL("kernel32.dll")
-	wnd          uintptr
-	edits        [3]uintptr
-	buttons      [8]uintptr
-	status       uintptr
-	inst         uintptr
-	mu           sync.Mutex
-	pixels       []byte
-	iw, ih       int
-	videoStop    chan struct{}
-	device       *USB
-	keyset       = map[byte]bool{}
-	mods         byte
-	mouseButtons byte
-	lastX, lastY int
-	mouseDown    bool
-	busy         bool
-	pasting      bool
-	cancelPaste  bool
-	mouseEnabled bool
-	tracking     bool
-	statusMu     sync.Mutex
-	statusText   string
+	u                                = syscall.NewLazyDLL("user32.dll")
+	g                                = syscall.NewLazyDLL("gdi32.dll")
+	k                                = syscall.NewLazyDLL("kernel32.dll")
+	wnd                              uintptr
+	edits                            [3]uintptr
+	buttons                          [8]uintptr
+	status                           uintptr
+	inst                             uintptr
+	mu                               sync.Mutex
+	pixels                           []byte
+	iw, ih                           int
+	videoStop                        chan struct{}
+	device                           *USB
+	keyset                           = map[byte]bool{}
+	mods                             byte
+	mouseButtons                     byte
+	lastX, lastY                     int
+	mouseDown                        bool
+	busy                             bool
+	pasting                          bool
+	cancelPaste                      bool
+	mouseEnabled                     bool
+	tracking                         bool
+	statusMu                         sync.Mutex
+	statusText                       string
+	scanMu                           sync.Mutex
+	scanResults                      []string
+	ui                               = map[int]uintptr{}
+	viewer                           rect
+	phoneRight                       = true
+	viewerPercent                    = 42
+	fontBody, fontTitle, fontSection uintptr
+	videoState, usbState             string = "Video: disconnected", "USB: disconnected"
 )
 
 func call(d *syscall.LazyDLL, n string, a ...uintptr) uintptr {
@@ -113,7 +121,20 @@ func text(h uintptr) string {
 }
 func control(class, title string, style uintptr, x, y, w, h, id int) uintptr {
 	a := call(u, "CreateWindowExW", 0, s(class), s(title), 0x50000000|style, uintptr(x), uintptr(y), uintptr(w), uintptr(h), wnd, uintptr(id), inst, 0)
-	call(u, "SendMessageW", a, 0x30, call(g, "GetStockObject", 17), 1)
+	if id != 0 {
+		ui[id] = a
+	}
+	font := fontBody
+	if id == 201 {
+		font = fontTitle
+	}
+	if id == 203 || id == 206 || id == 210 || id == 213 {
+		font = fontSection
+	}
+	if font == 0 {
+		font = call(g, "GetStockObject", 17)
+	}
+	call(u, "SendMessageW", a, 0x30, font, 1)
 	return a
 }
 func invalidate() { call(u, "InvalidateRect", wnd, 0, 0) }
@@ -122,6 +143,8 @@ func stream(raw string, stop chan struct{}) {
 		mu.Lock()
 		if videoStop == stop {
 			videoStop = nil
+			pixels = nil
+			call(u, "PostMessageW", wnd, 0x8003, 0, 0)
 		}
 		mu.Unlock()
 	}()
@@ -139,7 +162,7 @@ func stream(raw string, stop chan struct{}) {
 	}
 	req, e := http.NewRequest("GET", v.String(), nil)
 	if e != nil {
-		setStatus(e.Error())
+		setStatus("Invalid screen request")
 		return
 	}
 	ctx, cancel := contextFor(stop)
@@ -149,7 +172,7 @@ func stream(raw string, stop chan struct{}) {
 	defer tr.CloseIdleConnections()
 	res, e := (&http.Client{Transport: tr}).Do(req)
 	if e != nil {
-		setStatus("Video: " + e.Error())
+		setStatus("Video connection failed. Check IP, port and active sharing session.")
 		return
 	}
 	defer res.Body.Close()
@@ -157,7 +180,8 @@ func stream(raw string, stop chan struct{}) {
 		setStatus("Video HTTP " + res.Status)
 		return
 	}
-	setStatus("Video connected. Click picture to send keys. F8 releases mouse.")
+	call(u, "PostMessageW", wnd, 0x8003, 1, 0)
+	setStatus("Video connected. Connect USB to control the phone.")
 	buf := make([]byte, 32768)
 	var pending []byte
 	for {
@@ -196,7 +220,7 @@ func stream(raw string, stop chan struct{}) {
 		}
 		if err != nil {
 			if err != io.EOF {
-				setStatus("Video stopped: " + err.Error())
+				setStatus("Video stream ended. Connect again if needed.")
 			}
 			return
 		}
@@ -225,7 +249,7 @@ func paintWindow(h uintptr) {
 	dc := call(u, "BeginPaint", h, p(&ps))
 	var r rect
 	call(u, "GetClientRect", h, p(&r))
-	rr := rect{8, 150, r.R - 8, r.B - 36}
+	rr := viewer
 	if rr.B > rr.T {
 		call(u, "FillRect", dc, p(&rr), call(g, "GetStockObject", 4))
 		mu.Lock()
@@ -252,6 +276,7 @@ func toggleVideo() {
 		pixels = nil
 		mu.Unlock()
 		invalidate()
+		call(u, "PostMessageW", wnd, 0x8003, 0, 0)
 		setStatus("Video stopped")
 		return
 	}
@@ -261,24 +286,24 @@ func toggleVideo() {
 	go stream(text(edits[0]), stop)
 }
 func chooseDLL() string {
-	a := strings.TrimSpace(text(edits[2]))
-	if a != "" {
-		return a
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
 	}
-	exe, _ := os.Executable()
 	f := filepath.Join(filepath.Dir(exe), "libusb-1.0.dll")
-	if _, e := os.Stat(f); e == nil {
+	if fi, e := os.Stat(f); e == nil && !fi.IsDir() {
 		return f
 	}
-	home, _ := os.UserHomeDir()
-	matches, _ := filepath.Glob(filepath.Join(home, "Downloads", "scrcpy*", "scrcpy*", "libusb-1.0.dll"))
-	if len(matches) == 0 {
-		matches, _ = filepath.Glob(filepath.Join(home, "Downloads", "scrcpy*", "libusb-1.0.dll"))
-	}
-	if len(matches) > 0 {
-		return matches[0]
-	}
 	return ""
+}
+func refreshDLL() string {
+	f := chooseDLL()
+	label := "DLL missing - place libusb-1.0.dll beside EXE"
+	if f != "" {
+		label = "Local libusb-1.0.dll found"
+	}
+	call(u, "SetWindowTextW", ui[209], s(label))
+	return f
 }
 func usbAction(scan bool) {
 	mu.Lock()
@@ -293,6 +318,7 @@ func usbAction(scan bool) {
 			keyset = map[byte]bool{}
 			mods = 0
 			mu.Unlock()
+			call(u, "PostMessageW", wnd, 0x8004, 0, 0)
 			setStatus("USB disconnected")
 			return
 		}
@@ -303,12 +329,12 @@ func usbAction(scan bool) {
 	busy = true
 	mu.Unlock()
 	mouseEnabled = call(u, "SendMessageW", buttons[6], 0xF0, 0, 0) == 1
-	dll := chooseDLL()
-	serial := strings.TrimSpace(text(edits[1]))
+	dll := refreshDLL()
+	serial := selectedUSB(text(edits[1]))
 	go func() {
 		defer func() { mu.Lock(); busy = false; mu.Unlock() }()
 		if dll == "" {
-			setStatus("libusb DLL not found. Use path from official scrcpy package.")
+			setStatus("Missing libusb-1.0.dll beside OpenDroidLink.exe.")
 			return
 		}
 		d, ls, e := openUSB(dll, serial, scan, mouseEnabled)
@@ -317,14 +343,30 @@ func usbAction(scan bool) {
 			return
 		}
 		if scan {
-			call(u, "MessageBoxW", wnd, s(strings.Join(ls, "\r\n")), s("USB devices: copy serial into Serial field"), 0)
+			scanMu.Lock()
+			scanResults = append([]string(nil), ls...)
+			scanMu.Unlock()
+			call(u, "PostMessageW", wnd, 0x8002, 0, 0)
 			return
 		}
 		mu.Lock()
 		device = d
 		mu.Unlock()
+		call(u, "PostMessageW", wnd, 0x8004, 1, 0)
 		setStatus("USB connected. Click viewer. Ctrl+V types PC text (US layout).")
 	}()
+}
+
+// Accept either a manually entered serial/VID:PID or a scanned display label.
+func selectedUSB(v string) string {
+	parts := strings.Split(v, " | ")
+	if len(parts) >= 3 {
+		if serial := strings.TrimSpace(parts[len(parts)-1]); serial != "" {
+			return serial
+		}
+		return strings.TrimSpace(parts[len(parts)-2])
+	}
+	return strings.TrimSpace(v)
 }
 func send(id int, b []byte) {
 	if device != nil {
@@ -333,6 +375,7 @@ func send(id int, b []byte) {
 			device = nil
 			keyset = map[byte]bool{}
 			mods = 0
+			call(u, "PostMessageW", wnd, 0x8004, 0, 0)
 			setStatus("USB lost: " + e.Error() + ". Reconnect USB.")
 		}
 	}
@@ -532,11 +575,22 @@ func clamp(v int) byte {
 }
 func mouse(m uint32, l uintptr, w uintptr) {
 	x, y := int(int16(l)), int(int16(l>>16))
+	if m == 0x20a {
+		pt := point{int32(x), int32(y)}
+		call(u, "ScreenToClient", wnd, uintptr(unsafe.Pointer(&pt)))
+		x, y = int(pt.X), int(pt.Y)
+		if !insideViewer(x, y) {
+			return
+		}
+	}
 	if m == 0x201 || m == 0x204 || m == 0x207 {
-		if y < 150 {
+		if !insideViewer(x, y) {
 			return
 		}
 		call(u, "SetFocus", wnd)
+		if !mouseEnabled {
+			return
+		}
 		call(u, "SetCapture", wnd)
 		mouseDown = true
 		lastX = x
@@ -546,7 +600,7 @@ func mouse(m uint32, l uintptr, w uintptr) {
 		return
 	}
 	if m == 0x200 && !mouseDown {
-		if y < 150 {
+		if !insideViewer(x, y) {
 			tracking = false
 			return
 		}
@@ -594,6 +648,53 @@ func mouse(m uint32, l uintptr, w uintptr) {
 }
 func proc(h uintptr, m uint32, w, l uintptr) uintptr {
 	switch m {
+	case 0x8003:
+		if w == 1 {
+			videoState = "Video: connected"
+		} else {
+			videoState = "Video: disconnected"
+		}
+		updateConnections()
+		invalidate()
+		return 0
+	case 0x8004:
+		if w == 1 {
+			usbState = "USB: connected"
+		} else {
+			usbState = "USB: disconnected"
+		}
+		updateConnections()
+		return 0
+	case 0x0024:
+		type limits struct{ Reserved, MaxSize, MaxPos, MinTrack, MaxTrack point }
+		v := (*limits)(unsafe.Pointer(l))
+		v.MinTrack = point{780, 710}
+		return 0
+	case 0x8002:
+		scanMu.Lock()
+		list := append([]string(nil), scanResults...)
+		scanMu.Unlock()
+		previous := selectedUSB(text(edits[1]))
+		call(u, "SendMessageW", edits[1], 0x14B, 0, 0) // CB_RESETCONTENT
+		selected := false
+		for _, item := range list {
+			idx := call(u, "SendMessageW", edits[1], 0x143, 0, s(item)) // CB_ADDSTRING
+			if previous != "" && strings.EqualFold(selectedUSB(item), previous) && !selected {
+				call(u, "SendMessageW", edits[1], 0x14E, idx, 0) // CB_SETCURSEL
+				selected = true
+			}
+		}
+		if !selected {
+			call(u, "SetWindowTextW", edits[1], s(previous))
+		}
+		if len(list) == 0 {
+			setStatus("No accessible USB devices found. Check cable and driver.")
+			return 0
+		}
+		call(u, "SetFocus", edits[1])
+		call(u, "SendMessageW", edits[1], 0x14F, 1, 0) // CB_SHOWDROPDOWN
+		setStatus("Select your Android phone in the USB list, then click USB connect.")
+		return 0
 	case 0x8001:
 		statusMu.Lock()
 		v := statusText
@@ -602,14 +703,41 @@ func proc(h uintptr, m uint32, w, l uintptr) uintptr {
 		return 0
 	case 0x0005:
 		if status != 0 {
-			call(u, "MoveWindow", status, 8, uintptr(uint16(l>>16)-30), uintptr(uint16(l)-16), 25, 1)
+			layout()
 		}
-		invalidate()
+		call(u, "InvalidateRect", wnd, 0, 1)
+		return 0
 	case 0x000f:
 		paintWindow(h)
 		return 0
 	case 0x0111:
 		switch w & 0xffff {
+		case 110:
+			if copyText(selectedUSB(text(edits[1]))) {
+				setStatus("USB serial / ID copied")
+			}
+		case 111:
+			if copyText(strings.TrimSpace(text(edits[0]))) {
+				setStatus("Private connection URL copied")
+			}
+		case 112:
+			call(u, "SetWindowTextW", edits[0], s(strings.TrimSpace(clipboard())))
+		case 113:
+			phoneRight = !phoneRight
+			layout()
+			call(u, "InvalidateRect", wnd, 0, 1)
+		case 114:
+			if viewerPercent > 30 {
+				viewerPercent -= 6
+			}
+			layout()
+			call(u, "InvalidateRect", wnd, 0, 1)
+		case 115:
+			if viewerPercent < 66 {
+				viewerPercent += 6
+			}
+			layout()
+			call(u, "InvalidateRect", wnd, 0, 1)
 		case 101:
 			toggleVideo()
 		case 102:
@@ -625,7 +753,7 @@ func proc(h uintptr, m uint32, w, l uintptr) uintptr {
 			cancelPaste = true
 			mu.Unlock()
 		case 106:
-			call(u, "MessageBoxW", wnd, s("Use the screen URL shown on Android. USB: WinUSB driver and official libusb DLL required. Scan USB, then enter exact serial or VID:PID. Mouse is optional, relative (not absolute). F8 releases capture. Paste is ASCII US layout."), s("OpenDroidLink help"), 0)
+			call(u, "MessageBoxW", wnd, s("Use the screen URL shown on Android. USB: use WinUSB driver where needed. Put libusb-1.0.dll beside this EXE. Select your phone only. Scan USB, then choose your phone from the dropdown (or enter exact serial or VID:PID). Use Move left/right and +/- to adjust viewer. Mouse is optional, relative (not absolute). F8 releases capture. Paste is ASCII US layout."), s("OpenDroidLink help"), 0)
 		}
 		return 0
 	case 0x100, 0x104:
@@ -653,28 +781,145 @@ func proc(h uintptr, m uint32, w, l uintptr) uintptr {
 	}
 	return call(u, "DefWindowProcW", h, uintptr(m), w, l)
 }
+func insideViewer(x, y int) bool {
+	return x >= int(viewer.L) && x < int(viewer.R) && y >= int(viewer.T) && y < int(viewer.B)
+}
+func copyText(v string) bool {
+	if v == "" {
+		setStatus("Nothing to copy")
+		return false
+	}
+	b, e := syscall.UTF16FromString(v)
+	if e != nil {
+		return false
+	}
+	if call(u, "OpenClipboard", wnd) == 0 {
+		setStatus("Clipboard busy. Try again.")
+		return false
+	}
+	defer call(u, "CloseClipboard")
+	h := call(k, "GlobalAlloc", 0x42, uintptr(len(b)*2))
+	if h == 0 {
+		return false
+	}
+	q := call(k, "GlobalLock", h)
+	if q == 0 {
+		call(k, "GlobalFree", h)
+		return false
+	}
+	copy(unsafe.Slice((*uint16)(unsafe.Pointer(q)), len(b)), b)
+	call(k, "GlobalUnlock", h)
+	if call(u, "EmptyClipboard") == 0 || call(u, "SetClipboardData", 13, h) == 0 {
+		call(k, "GlobalFree", h)
+		setStatus("Copy failed")
+		return false
+	}
+	return true
+}
+func updateConnections() { call(u, "SetWindowTextW", ui[202], s(videoState+"   |   "+usbState)) }
+func move(id, x, y, w, h int) {
+	if w < 1 {
+		w = 1
+	}
+	if h < 1 {
+		h = 1
+	}
+	call(u, "MoveWindow", ui[id], uintptr(x), uintptr(y), uintptr(w), uintptr(h), 1)
+}
+func layout() {
+	var r rect
+	call(u, "GetClientRect", wnd, p(&r))
+	w, h := int(r.R), int(r.B)
+	if w < 100 || h < 100 {
+		return
+	}
+	pad, gap := 20, 20
+	usable := w - 2*pad - gap
+	vw := usable * viewerPercent / 100
+	if vw < 245 {
+		vw = 245
+	}
+	if vw > usable-340 {
+		vw = usable - 340
+	}
+	cw := usable - vw
+	cx, vx := pad, pad+cw+gap
+	if !phoneRight {
+		vx = pad
+		cx = pad + vw + gap
+	}
+	viewer = rect{int32(vx), 84, int32(vx + vw), int32(h - 42)}
+	move(201, cx, 14, cw, 32)
+	move(202, cx, 50, cw, 24)
+	move(203, cx, 88, cw, 24)
+	move(204, cx, 116, cw, 20)
+	move(301, cx, 140, cw, 30)
+	half := (cw - 8) / 2
+	move(111, cx, 178, half, 30)
+	move(112, cx+half+8, 178, cw-half-8, 30)
+	move(101, cx, 216, cw, 34)
+	move(206, cx, 270, cw, 24)
+	move(207, cx, 299, cw, 20)
+	move(109, cx, 323, cw, 240)
+	move(102, cx, 359, half, 30)
+	move(110, cx+half+8, 359, cw-half-8, 30)
+	move(107, cx, 397, cw, 26)
+	move(103, cx, 429, cw, 34)
+	move(209, cx, 468, cw, 24)
+	move(210, cx, 502, cw, 24)
+	move(104, cx, 532, half, 30)
+	move(108, cx+half+8, 532, cw-half-8, 30)
+	move(105, cx, 570, half, 30)
+	move(106, cx+half+8, 570, cw-half-8, 30)
+	move(213, vx, 15, vw, 26)
+	move(113, vx, 46, vw-104, 30)
+	move(114, vx+vw-96, 46, 44, 30)
+	move(115, vx+vw-44, 46, 44, 30)
+	if phoneRight {
+		call(u, "SetWindowTextW", ui[113], s("Move to left"))
+	} else {
+		call(u, "SetWindowTextW", ui[113], s("Move to right"))
+	}
+	move(214, pad, h-30, w-2*pad, 24)
+}
 func main() {
 	runtime.LockOSThread()
 	inst = call(k, "GetModuleHandleW", 0)
+	fontBody = call(g, "CreateFontW", uintptr(int32ToUint(-16)), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, s("Segoe UI"))
+	fontTitle = call(g, "CreateFontW", uintptr(int32ToUint(-25)), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, s("Segoe UI"))
+	fontSection = call(g, "CreateFontW", uintptr(int32ToUint(-17)), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, s("Segoe UI"))
 	class := s("OpenDroidLinkNative")
-	c := wc{Proc: syscall.NewCallback(proc), Instance: inst, Cursor: call(u, "LoadCursorW", 0, 32512), Bg: 6, Name: class}
+	c := wc{Proc: syscall.NewCallback(proc), Instance: inst, Cursor: call(u, "LoadCursorW", 0, 32512), Bg: 16, Name: class}
 	call(u, "RegisterClassW", p(&c))
-	wnd = call(u, "CreateWindowExW", 0, class, s("OpenDroidLink 0.3 Preview"), 0xcf0000, 100, 50, 880, 760, 0, 0, inst, 0)
-	control("STATIC", "Screen URL", 0, 10, 12, 100, 24, 0)
-	edits[0] = control("EDIT", "", 0x800000|0x80, 110, 10, 520, 25, 0)
-	buttons[0] = control("BUTTON", "Video connect / stop", 0, 640, 10, 205, 26, 101)
-	control("STATIC", "USB serial / ID", 0, 10, 44, 100, 24, 0)
-	edits[1] = control("EDIT", "", 0x800000|0x80, 110, 42, 520, 25, 0)
-	buttons[1] = control("BUTTON", "Scan USB", 0, 640, 42, 98, 26, 102)
-	buttons[2] = control("BUTTON", "USB connect", 0, 744, 42, 101, 26, 103)
-	control("STATIC", "libusb DLL", 0, 10, 76, 100, 24, 0)
-	edits[2] = control("EDIT", "", 0x800000|0x80, 110, 74, 520, 25, 0)
-	buttons[3] = control("BUTTON", "Paste PC text", 0, 640, 74, 205, 26, 104)
-	buttons[4] = control("BUTTON", "Focus keyboard", 0, 110, 108, 180, 28, 105)
-	buttons[5] = control("BUTTON", "Help", 0, 300, 108, 120, 28, 106)
-	buttons[6] = control("BUTTON", "Enable USB mouse", 3, 430, 108, 145, 28, 107)
-	buttons[7] = control("BUTTON", "Cancel paste", 0, 590, 108, 130, 28, 108)
-	status = control("STATIC", "Enter Android screen URL and connect USB.", 0, 8, 680, 840, 25, 0)
+	wnd = call(u, "CreateWindowExW", 0, class, s("OpenDroidLink 0.4 Preview"), 0xcf0000|0x02000000, 60, 40, 1080, 800, 0, 0, inst, 0)
+	control("STATIC", "OpenDroidLink", 0, 0, 0, 1, 1, 201)
+	control("STATIC", videoState+"   |   "+usbState, 0, 0, 0, 1, 1, 202)
+	control("STATIC", "01   Screen sharing", 0, 0, 0, 1, 1, 203)
+	control("STATIC", "Private URL from Android", 0, 0, 0, 1, 1, 204)
+	edits[0] = control("EDIT", "", 0x800000|0x80|0x10000, 0, 0, 1, 1, 301)
+	buttons[0] = control("BUTTON", "Connect / stop video", 0, 0, 0, 1, 1, 101)
+	control("BUTTON", "Copy URL", 0, 0, 0, 1, 1, 111)
+	control("BUTTON", "Paste URL", 0, 0, 0, 1, 1, 112)
+	control("STATIC", "02   USB control", 0, 0, 0, 1, 1, 206)
+	control("STATIC", "Select Android phone or enter serial", 0, 0, 0, 1, 1, 207)
+	edits[1] = control("COMBOBOX", "", 0x200000|0x10000|0x40|2, 0, 0, 1, 240, 109)
+	buttons[1] = control("BUTTON", "Scan USB", 0, 0, 0, 1, 1, 102)
+	control("BUTTON", "Copy serial / ID", 0, 0, 0, 1, 1, 110)
+	buttons[6] = control("BUTTON", "Enable relative USB mouse", 3, 0, 0, 1, 1, 107)
+	buttons[2] = control("BUTTON", "Connect / disconnect USB", 0, 0, 0, 1, 1, 103)
+	control("STATIC", "", 0, 0, 0, 1, 1, 209)
+	control("STATIC", "03   Keyboard & clipboard", 0, 0, 0, 1, 1, 210)
+	buttons[3] = control("BUTTON", "Paste PC text", 0, 0, 0, 1, 1, 104)
+	buttons[7] = control("BUTTON", "Cancel paste", 0, 0, 0, 1, 1, 108)
+	buttons[4] = control("BUTTON", "Focus keyboard", 0, 0, 0, 1, 1, 105)
+	buttons[5] = control("BUTTON", "Help / F8", 0, 0, 0, 1, 1, 106)
+	control("STATIC", "Phone viewer", 0, 0, 0, 1, 1, 213)
+	control("BUTTON", "Move to left", 0, 0, 0, 1, 1, 113)
+	control("BUTTON", "-", 0, 0, 0, 1, 1, 114)
+	control("BUTTON", "+", 0, 0, 0, 1, 1, 115)
+	status = control("STATIC", "Start screen sharing on Android, then paste the private URL here.", 0, 0, 0, 1, 1, 214)
+	refreshDLL()
+	layout()
 	call(u, "ShowWindow", wnd, 5)
 	call(u, "UpdateWindow", wnd)
 	var m msg
@@ -687,4 +932,10 @@ func main() {
 		device.close()
 	}
 	mu.Unlock()
+	for _, f := range []uintptr{fontBody, fontTitle, fontSection} {
+		if f != 0 {
+			call(g, "DeleteObject", f)
+		}
+	}
 }
+func int32ToUint(v int32) uint32 { return uint32(v) }
