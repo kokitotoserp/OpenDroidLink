@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -50,6 +51,9 @@ var (
 	viewer                           rect
 	phoneRight                       = true
 	viewerPercent                    = 42
+	frameQueued                      atomic.Bool
+	backDC, backBitmap, backOld      uintptr
+	backW, backH                     int
 	fontBody, fontTitle, fontSection uintptr
 	videoState, usbState             string = "Video: disconnected", "USB: disconnected"
 )
@@ -137,7 +141,50 @@ func control(class, title string, style uintptr, x, y, w, h, id int) uintptr {
 	call(u, "SendMessageW", a, 0x30, font, 1)
 	return a
 }
-func invalidate() { call(u, "InvalidateRect", wnd, 0, 0) }
+
+// Coalesce worker frame notifications; only the UI thread reads viewer geometry.
+func invalidate() {
+	if frameQueued.CompareAndSwap(false, true) {
+		if call(u, "PostMessageW", wnd, 0x8005, 0, 0) == 0 {
+			frameQueued.Store(false)
+		}
+	}
+}
+func freeBackBuffer() {
+	if backDC != 0 {
+		if backOld != 0 {
+			call(g, "SelectObject", backDC, backOld)
+		}
+		if backBitmap != 0 {
+			call(g, "DeleteObject", backBitmap)
+		}
+		call(g, "DeleteDC", backDC)
+	}
+	backDC, backBitmap, backOld, backW, backH = 0, 0, 0, 0, 0
+}
+func ensureBackBuffer(dc uintptr, w, h int) bool {
+	if backDC != 0 && backW == w && backH == h {
+		return true
+	}
+	freeBackBuffer()
+	backDC = call(g, "CreateCompatibleDC", dc)
+	if backDC == 0 {
+		return false
+	}
+	backBitmap = call(g, "CreateCompatibleBitmap", dc, uintptr(w), uintptr(h))
+	if backBitmap == 0 {
+		freeBackBuffer()
+		return false
+	}
+	backOld = call(g, "SelectObject", backDC, backBitmap)
+	if backOld == 0 || backOld == ^uintptr(0) {
+		backOld = 0
+		freeBackBuffer()
+		return false
+	}
+	backW, backH = w, h
+	return true
+}
 func stream(raw string, stop chan struct{}) {
 	defer func() {
 		mu.Lock()
@@ -214,7 +261,7 @@ func stream(raw string, stop chan struct{}) {
 				}
 				img, er := jpeg.Decode(bytes.NewReader(frame))
 				if er == nil {
-					show(img)
+					show(img, stop)
 				}
 			}
 		}
@@ -226,7 +273,7 @@ func stream(raw string, stop chan struct{}) {
 		}
 	}
 }
-func show(img image.Image) {
+func show(img image.Image, stop chan struct{}) {
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
 	out := make([]byte, w*h*4)
@@ -240,6 +287,10 @@ func show(img image.Image) {
 		}
 	}
 	mu.Lock()
+	if videoStop != stop {
+		mu.Unlock()
+		return
+	}
 	pixels, iw, ih = out, w, h
 	mu.Unlock()
 	invalidate()
@@ -247,26 +298,39 @@ func show(img image.Image) {
 func paintWindow(h uintptr) {
 	var ps paint
 	dc := call(u, "BeginPaint", h, p(&ps))
-	var r rect
-	call(u, "GetClientRect", h, p(&r))
+	defer call(u, "EndPaint", h, p(&ps))
 	rr := viewer
-	if rr.B > rr.T {
-		call(u, "FillRect", dc, p(&rr), call(g, "GetStockObject", 4))
-		mu.Lock()
-		if len(pixels) > 0 {
-			w, hh := int(rr.R-rr.L), int(rr.B-rr.T)
-			if w*ih > hh*iw {
-				w = hh * iw / ih
-			} else {
-				hh = w * ih / iw
-			}
-			info := bitmap{Size: 40, Width: int32(iw), Height: -int32(ih), Planes: 1, Bits: 32}
-			call(g, "SetStretchBltMode", dc, 4)
-			call(g, "StretchDIBits", dc, uintptr(int(rr.L)+(int(rr.R-rr.L)-w)/2), uintptr(int(rr.T)+(int(rr.B-rr.T)-hh)/2), uintptr(w), uintptr(hh), 0, 0, uintptr(iw), uintptr(ih), uintptr(unsafe.Pointer(&pixels[0])), p(&info), 0, 0x00CC0020)
-		}
-		mu.Unlock()
+	vw, vh := int(rr.R-rr.L), int(rr.B-rr.T)
+	if dc == 0 || vw <= 0 || vh <= 0 || ps.R.R <= rr.L || ps.R.L >= rr.R || ps.R.B <= rr.T || ps.R.T >= rr.B {
+		return
 	}
-	call(u, "EndPaint", h, p(&ps))
+	// Frames are immutable once published: release the USB/frame mutex before rendering.
+	mu.Lock()
+	pix, fw, fh := pixels, iw, ih
+	mu.Unlock()
+	// If GDI cannot allocate a back buffer, leave the previous image on screen.
+	if !ensureBackBuffer(dc, vw, vh) {
+		return
+	}
+	local := rect{0, 0, int32(vw), int32(vh)}
+	call(u, "FillRect", backDC, p(&local), call(g, "GetStockObject", 4))
+	if fw > 0 && fh > 0 && len(pix) >= fw*fh*4 {
+		w, hh := vw, vh
+		if w*fh > hh*fw {
+			w = hh * fw / fh
+		} else {
+			hh = w * fh / fw
+		}
+		if w > 0 && hh > 0 {
+			info := bitmap{Size: 40, Width: int32(fw), Height: -int32(fh), Planes: 1, Bits: 32}
+			// COLORONCOLOR is faster than HALFTONE for live video.
+			call(g, "SetStretchBltMode", backDC, 3)
+			call(g, "StretchDIBits", backDC, uintptr((vw-w)/2), uintptr((vh-hh)/2), uintptr(w), uintptr(hh), 0, 0, uintptr(fw), uintptr(fh), uintptr(unsafe.Pointer(&pix[0])), p(&info), 0, 0x00CC0020)
+			runtime.KeepAlive(pix)
+		}
+	}
+	// Present the complete image and letterbox in one operation; no visible black clear.
+	call(g, "BitBlt", dc, uintptr(rr.L), uintptr(rr.T), uintptr(vw), uintptr(vh), backDC, 0, 0, 0x00CC0020)
 }
 func toggleVideo() {
 	mu.Lock()
@@ -648,6 +712,13 @@ func mouse(m uint32, l uintptr, w uintptr) {
 }
 func proc(h uintptr, m uint32, w, l uintptr) uintptr {
 	switch m {
+	case 0x8005:
+		frameQueued.Store(false)
+		rr := viewer
+		if rr.R > rr.L && rr.B > rr.T {
+			call(u, "InvalidateRect", h, p(&rr), 0)
+		}
+		return 0
 	case 0x8003:
 		if w == 1 {
 			videoState = "Video: connected"
@@ -776,6 +847,7 @@ func proc(h uintptr, m uint32, w, l uintptr) uintptr {
 		mouse(m, l, w)
 		return 0
 	case 0x0002:
+		freeBackBuffer()
 		call(u, "PostQuitMessage", 0)
 		return 0
 	}
@@ -891,7 +963,7 @@ func main() {
 	class := s("OpenDroidLinkNative")
 	c := wc{Proc: syscall.NewCallback(proc), Instance: inst, Cursor: call(u, "LoadCursorW", 0, 32512), Bg: 16, Name: class}
 	call(u, "RegisterClassW", p(&c))
-	wnd = call(u, "CreateWindowExW", 0, class, s("OpenDroidLink 0.4 Preview"), 0xcf0000|0x02000000, 60, 40, 1080, 800, 0, 0, inst, 0)
+	wnd = call(u, "CreateWindowExW", 0, class, s("OpenDroidLink 0.4.2 Preview"), 0xcf0000|0x02000000, 60, 40, 1080, 800, 0, 0, inst, 0)
 	control("STATIC", "OpenDroidLink", 0, 0, 0, 1, 1, 201)
 	control("STATIC", videoState+"   |   "+usbState, 0, 0, 0, 1, 1, 202)
 	control("STATIC", "01   Screen sharing", 0, 0, 0, 1, 1, 203)
