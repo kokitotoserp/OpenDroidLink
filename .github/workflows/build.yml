@@ -27,11 +27,29 @@ jobs:
         working-directory: windows
         run: go build -ldflags="-H windowsgui -s -w" -o OpenDroidLink.exe .
 
-      - name: Upload Windows EXE
+      - name: Prepare Windows package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          New-Item -ItemType Directory -Force -Path release/windows
+
+          Copy-Item windows/OpenDroidLink.exe release/windows/
+          Copy-Item libusb-1.0.dll release/windows/
+          Copy-Item LICENSE.txt release/windows/
+          Copy-Item README.md release/windows/
+
+          if (!(Test-Path release/windows/libusb-1.0.dll)) {
+            throw "libusb-1.0.dll is missing!"
+          }
+
+          Get-ChildItem release/windows
+
+      - name: Upload Windows package
         uses: actions/upload-artifact@v4
         with:
           name: OpenDroidLink-Windows
-          path: windows/OpenDroidLink.exe
+          path: release/windows/
           if-no-files-found: error
 
   android:
@@ -57,7 +75,6 @@ jobs:
           test -d "$SDK/build-tools/35.0.0"
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
-          echo "Android SDK is ready"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
