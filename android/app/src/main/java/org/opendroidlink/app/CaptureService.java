@@ -29,15 +29,13 @@ public class CaptureService extends Service {
     private MediaProjection projection;
     private VirtualDisplay display;
     private ImageReader reader;
-    private Bitmap bitmap, cropped, latest;
+    private Bitmap bitmap, latest;
     private boolean dirty;
-    private Canvas cropCanvas;
     private ByteBuffer padding;
     private final ByteArrayOutputStream jpegBuffer=new ByteArrayOutputStream(128*1024);
-    private final Paint cropPaint=new Paint();
     private final Object frameSignal=new Object();
     private final java.util.concurrent.atomic.AtomicInteger viewers=new java.util.concurrent.atomic.AtomicInteger();
-    private int maxEdge=720, fps=20, quality=85;
+    private int maxEdge=1440, fps=20, quality=92;
     private volatile boolean active;
     private final Runnable captureTick=new Runnable(){public void run(){
         if(!active)return;
@@ -70,11 +68,13 @@ public class CaptureService extends Service {
             projection=getSystemService(MediaProjectionManager.class).getMediaProjection(i.getIntExtra("result",Activity.RESULT_CANCELED),data);
             if(projection==null)throw new IOException("Screen sharing permission denied");
             int mode=i.getIntExtra("qualityMode",0);
-            if(mode==1){maxEdge=960;fps=15;quality=90;}
-            else if(mode==2){maxEdge=540;fps=12;quality=78;}
+            if(mode==1){maxEdge=1920;fps=15;}
+            else if(mode==2){maxEdge=960;fps=15;}
+            else if(mode==3){maxEdge=4096;fps=12;}
+            quality=Math.max(50,Math.min(100,i.getIntExtra("jpegQuality",92)));
             captureThread=new HandlerThread("ScreenCapture",android.os.Process.THREAD_PRIORITY_BACKGROUND);captureThread.start();handler=new Handler(captureThread.getLooper());
             DisplayMetrics m=new DisplayMetrics();getSystemService(WindowManager.class).getDefaultDisplay().getRealMetrics(m);density=m.densityDpi;
-            float scale=Math.min(1f,(float)maxEdge/Math.max(m.widthPixels,m.heightPixels));width=Math.max(1,Math.round(m.widthPixels*scale));height=Math.max(1,Math.round(m.heightPixels*scale));
+            int[] size=FrameLayout.fit(m.widthPixels,m.heightPixels,maxEdge);width=size[0];height=size[1];
             projection.registerCallback(new MediaProjection.Callback(){@Override public void onStop(){if(!closing)stopSelf();}@Override public void onCapturedContentVisibilityChanged(boolean visible){
                 // A hidden capture is not a live full-screen view. End the session
                 // rather than silently serving a stale image to the computer.
@@ -84,7 +84,7 @@ public class CaptureService extends Service {
                     stopSelf();
                 }
             }
-            @Override public void onCapturedContentResize(int w,int h){if(!active||w<1||h<1)return;float s=Math.min(1f,(float)maxEdge/Math.max(w,h));int nw=Math.max(1,Math.round(w*s)),nh=Math.max(1,Math.round(h*s));if(nw==width&&nh==height)return;try{replaceReader(nw,nh);}catch(Exception e){stopSelf();}}},handler);
+            @Override public void onCapturedContentResize(int w,int h){if(!active||w<1||h<1)return;int[] size=FrameLayout.fit(w,h,maxEdge);int nw=size[0],nh=size[1];if(nw==width&&nh==height)return;try{replaceReader(nw,nh);}catch(Exception e){stopSelf();}}},handler);
             reader=createReader(width,height);display=projection.createVirtualDisplay("OpenDroidLink",width,height,density,DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,reader.getSurface(),null,handler);
             active=true;running=true;status="Sharing on trusted Wi-Fi. Enter this URL in Windows:\nhttp://"+ip.getHostAddress()+":8080/stream.mjpeg?token="+token+"\n\nStop sharing to revoke this session.";
             handler.post(captureTick);
@@ -94,7 +94,7 @@ public class CaptureService extends Service {
     }
     private InetAddress wifiAddress(){ConnectivityManager cm=getSystemService(ConnectivityManager.class);for(Network n:cm.getAllNetworks()){NetworkCapabilities c=cm.getNetworkCapabilities(n);if(c==null||!c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))continue;LinkProperties p=cm.getLinkProperties(n);if(p==null)continue;for(LinkAddress a:p.getLinkAddresses())if(a.getAddress() instanceof Inet4Address&&!a.getAddress().isLoopbackAddress())return a.getAddress();}return null;}
     private ImageReader createReader(int w,int h){return ImageReader.newInstance(w,h,PixelFormat.RGBA_8888,2);}
-    private void releaseBitmaps(){if(bitmap!=null)bitmap.recycle();if(cropped!=null)cropped.recycle();bitmap=null;cropped=null;latest=null;dirty=false;cropCanvas=null;padding=null;}
+    private void releaseBitmaps(){if(bitmap!=null)bitmap.recycle();bitmap=null;latest=null;dirty=false;padding=null;}
     private void replaceReader(int w,int h){ImageReader old=reader;ImageReader next=createReader(w,h);try{display.resize(w,h,density);display.setSurface(next.getSurface());reader=next;width=w;height=h;if(old!=null)old.close();releaseBitmaps();frame=null;}catch(RuntimeException e){next.close();throw e;}}
     // Poll only at the selected rate; always drain old images, even when nobody is watching.
     private void captureLatest(){
@@ -105,20 +105,16 @@ public class CaptureService extends Service {
             if(img!=null){
             Image.Plane plane=img.getPlanes()[0];
             if(plane.getPixelStride()!=4)return;
-            int stride=plane.getRowStride()/4,w=img.getWidth(),h=img.getHeight();
-            if(stride<w)return;
-            if(bitmap==null||bitmap.getWidth()!=stride||bitmap.getHeight()!=h){releaseBitmaps();bitmap=Bitmap.createBitmap(stride,h,Bitmap.Config.ARGB_8888);}
-            ByteBuffer b=plane.getBuffer();b.rewind();int need=bitmap.getByteCount();
-            if(b.remaining()<need){
-                if(padding==null||padding.capacity()!=need)padding=ByteBuffer.allocateDirect(need);
-                padding.clear();padding.put(b);while(padding.position()<need)padding.put((byte)0);padding.flip();b=padding;
-            }
-            bitmap.copyPixelsFromBuffer(b);
+            int w=img.getWidth(),h=img.getHeight(),stride=plane.getRowStride();
+            // Retain the newest raw bitmap at the slower idle polling rate.
+            // A new viewer can then see a static screen immediately; no JPEG
+            // compression runs while nobody is watching.
+            if(bitmap==null||bitmap.getWidth()!=w||bitmap.getHeight()!=h){releaseBitmaps();bitmap=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);}
+            int need=FrameLayout.bytes(w,h);
+            if(stride!=w*4&&(padding==null||padding.capacity()<need))padding=ByteBuffer.allocateDirect(need);
+            ByteBuffer packed=FrameLayout.packed(plane.getBuffer(),w,h,stride,padding);
+            bitmap.copyPixelsFromBuffer(packed);
             target=bitmap;
-            if(stride!=w){
-                if(cropped==null||cropped.getWidth()!=w||cropped.getHeight()!=h){if(cropped!=null)cropped.recycle();cropped=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);cropCanvas=new Canvas(cropped);}
-                cropCanvas.drawBitmap(bitmap,0f,0f,cropPaint);target=cropped;
-            }
             latest=target;dirty=true;
             }
         } // Release the ImageReader buffer before JPEG compression.

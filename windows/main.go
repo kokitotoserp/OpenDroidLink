@@ -2,10 +2,7 @@
 package main
 
 import (
-	"bytes"
 	"image"
-	"image/draw"
-	"image/jpeg"
 	"io"
 	"net/http"
 	"net/url"
@@ -230,13 +227,20 @@ func stream(raw string, stop chan struct{}) {
 		setStatus("Video HTTP " + res.Status)
 		return
 	}
-	call(u, "PostMessageW", wnd, 0x8003, 1, 0)
-	setStatus("Video connected. Connect USB to control the phone.")
-	// Decode only the newest complete frame if the CPU falls behind.
+	r, e := frameReader(res.Body, res.Header.Get("Content-Type"))
+	if e != nil {
+		setStatus("Invalid MJPEG response. Check screen URL.")
+		return
+	}
+	// A transport can stay open without producing any frames. Cancel it after
+	// 12 seconds without a complete JPEG part (Android sends keepalive frames).
+	watchdog := time.AfterFunc(12*time.Second, cancel)
+	defer watchdog.Stop()
 	frames := make(chan []byte, 1)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		first := true
 		for {
 			select {
 			case <-stop:
@@ -245,77 +249,56 @@ func stream(raw string, stop chan struct{}) {
 				if !ok {
 					return
 				}
-				cfg, er := jpeg.DecodeConfig(bytes.NewReader(frame))
-				if er != nil || cfg.Width < 1 || cfg.Height < 1 || cfg.Width > 4096 || cfg.Height > 4096 {
+				img, er := decodeFrame(frame)
+				if er != nil {
 					continue
 				}
-				img, er := jpeg.Decode(bytes.NewReader(frame))
-				if er == nil {
-					show(img, stop)
+				show(img, stop)
+				if first {
+					first = false
+					mu.Lock()
+					if videoStop == stop {
+						call(u, "PostMessageW", wnd, 0x8003, 1, 0)
+						setStatus("Video connected. Connect USB to control the phone.")
+					}
+					mu.Unlock()
 				}
 			}
 		}
 	}()
 	defer func() { close(frames); <-done }()
-	buf := make([]byte, 65536)
-	var pending []byte
 	for {
-		n, err := res.Body.Read(buf)
-		if n > 0 {
-			pending = append(pending, buf[:n]...)
-			for {
-				a := bytes.Index(pending, []byte{255, 216})
-				if a < 0 {
-					if len(pending) > 1 {
-						pending = pending[len(pending)-1:]
-					}
-					break
-				}
-				pending = pending[a:]
-				b := bytes.Index(pending[2:], []byte{255, 217})
-				if b < 0 {
-					if len(pending) > 12<<20 {
-						setStatus("Frame too large")
-						return
-					}
-					break
-				}
-				b += 4
-				frame := append([]byte(nil), pending[:b]...)
-				pending = pending[b:]
-				select {
-				case frames <- frame:
-				default:
-					select {
-					case <-frames:
-					default:
-					}
-					select {
-					case frames <- frame:
-					default:
-					}
-				}
-			}
-		}
+		frame, err := readFrame(r)
 		if err != nil {
-			if err != io.EOF {
-				setStatus("Video stream ended. Connect again if needed.")
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err == io.EOF {
+				setStatus("Video ended. Start sharing again if needed.")
+			} else {
+				setStatus("Video interrupted or invalid frame. Reconnect using the current URL.")
 			}
 			return
+		}
+		watchdog.Reset(12 * time.Second)
+		select {
+		case frames <- frame:
+		default:
+			select {
+			case <-frames:
+			default:
+			}
+			select {
+			case frames <- frame:
+			default:
+			}
 		}
 	}
 }
 func show(img image.Image, stop chan struct{}) {
-	b := img.Bounds()
-	w, h := b.Dx(), b.Dy()
-	// draw.Draw has an optimized YCbCr conversion for JPEG images.
-	// Convert RGBA to the BGRA byte order required by Win32 DIBs.
-	rgba := image.NewRGBA(image.Rect(0, 0, w, h))
-	draw.Draw(rgba, rgba.Bounds(), img, b.Min, draw.Src)
-	out := rgba.Pix
-	for i := 0; i < len(out); i += 4 {
-		out[i], out[i+2] = out[i+2], out[i]
-	}
+	out, w, h := dibPixels(img)
 	mu.Lock()
 	if videoStop != stop {
 		mu.Unlock()
@@ -1087,7 +1070,7 @@ func main() {
 	class := s("OpenDroidLinkNative")
 	c := wc{Proc: syscall.NewCallback(proc), Instance: inst, Cursor: call(u, "LoadCursorW", 0, 32512), Bg: 16, Name: class}
 	call(u, "RegisterClassW", p(&c))
-	wnd = call(u, "CreateWindowExW", 0, class, s("OpenDroidLink 0.4.4 Touch Preview"), 0xcf0000|0x02000000, 60, 40, 1080, 800, 0, 0, inst, 0)
+	wnd = call(u, "CreateWindowExW", 0, class, s("OpenDroidLink 0.4.6 Quality Preview"), 0xcf0000|0x02000000, 60, 40, 1080, 800, 0, 0, inst, 0)
 	control("STATIC", "OpenDroidLink", 0, 0, 0, 1, 1, 201)
 	control("STATIC", videoState+"   |   "+usbState, 0, 0, 0, 1, 1, 202)
 	control("STATIC", "01   Screen sharing", 0, 0, 0, 1, 1, 203)

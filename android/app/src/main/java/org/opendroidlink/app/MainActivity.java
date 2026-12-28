@@ -22,6 +22,7 @@ import android.view.View;
 import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.Spinner;
+import android.widget.SeekBar;
 import android.widget.ArrayAdapter;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -36,6 +37,7 @@ public class MainActivity extends Activity {
     private String lastStatus;
     private boolean lastRunning;
     private Spinner qualityMode;
+    private SeekBar jpegQuality;
     private final Handler handler=new Handler(Looper.getMainLooper());
     private int dp(float v){return Math.round(v*getResources().getDisplayMetrics().density);}
     private GradientDrawable shape(int color,int radius){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));return d;}
@@ -48,7 +50,7 @@ public class MainActivity extends Activity {
     private final Runnable refresh=new Runnable(){public void run(){String value=CaptureService.status;String url=currentUrl();boolean ready=url!=null;boolean running=CaptureService.running;
         if(!value.equals(lastStatus)||running!=lastRunning){lastStatus=value;lastRunning=running;address.setText(ready?url:"Connection URL will appear here.");message.setText(ready?"Use this private link in the Windows app. Stop sharing to revoke it.":value);
         state.setText(ready?"●  Sharing active":running?"●  Starting":"○  Not sharing");state.setTextColor(ready?0xff137749:MUTED);
-        copy.setEnabled(ready);token.setEnabled(ready);share.setEnabled(ready);start.setEnabled(!running);stop.setEnabled(running);qualityMode.setEnabled(!running); } handler.postDelayed(this,800);}};
+        copy.setEnabled(ready);token.setEnabled(ready);share.setEnabled(ready);start.setEnabled(!running);stop.setEnabled(running);qualityMode.setEnabled(!running);jpegQuality.setEnabled(!running); } handler.postDelayed(this,800);}};
     @Override public void onCreate(Bundle saved){super.onCreate(saved);
         getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|(Build.VERSION.SDK_INT>=26?View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR:0));
@@ -57,13 +59,19 @@ public class MainActivity extends Activity {
         if(Build.VERSION.SDK_INT>=35){getWindow().setDecorFitsSystemWindows(false);scroll.setOnApplyWindowInsetsListener((v,insets)->{Insets i=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());v.setPadding(i.left,i.top,i.right,i.bottom);return insets;});}
         ImageView brandIcon=new ImageView(this);brandIcon.setImageResource(R.mipmap.ic_launcher);brandIcon.setContentDescription(getString(R.string.app_name));
         LinearLayout.LayoutParams brandLp=new LinearLayout.LayoutParams(dp(64),dp(64));root.addView(brandIcon,brandLp);
-        add(root,label("OPEN SOURCE  /  PREVIEW 0.4.5",12,BLUE,true),12);
+        add(root,label("OPEN SOURCE  /  PREVIEW 0.4.6",12,BLUE,true),12);
         add(root,label("OpenDroidLink",30,INK,true),8);
         add(root,label("Your Android screen, on your computer.",15,MUTED,false),5);
         LinearLayout session=card();add(root,session,24);add(session,label("01   Screen sharing",18,INK,true),0);
         state=label("○  Not sharing",15,MUTED,true);add(session,state,12);
         add(session,label("Full screen sharing • Quality (before Start)",13,MUTED,true),12);
-        qualityMode=new Spinner(this);ArrayAdapter<String> modes=new ArrayAdapter<>(this,android.R.layout.simple_spinner_item,new String[]{"Smooth — 720 px / 20 FPS max","Detail — 960 px / 15 FPS max","Battery saver — 540 px / 12 FPS max"});modes.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);qualityMode.setAdapter(modes);add(session,qualityMode,6);
+        qualityMode=new Spinner(this);ArrayAdapter<String> modes=new ArrayAdapter<>(this,android.R.layout.simple_spinner_item,new String[]{"Balanced — 1440 px / 20 FPS max","Detail — 1920 px / 15 FPS max","Light — 960 px / 15 FPS max","Native (up to 4096 px) / 12 FPS max"});modes.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);qualityMode.setAdapter(modes);add(session,qualityMode,6);
+        android.content.SharedPreferences prefs=getSharedPreferences("quality",MODE_PRIVATE);
+        qualityMode.setSelection(Math.max(0,Math.min(3,prefs.getInt("mode",0))));
+        TextView qualityLabel=label("JPEG quality",13,MUTED,true);add(session,qualityLabel,10);
+        jpegQuality=new SeekBar(this);jpegQuality.setMax(50);jpegQuality.setProgress(Math.max(0,Math.min(50,prefs.getInt("jpeg",92)-50)));add(session,jpegQuality,2);
+        qualityLabel.setText("JPEG quality: "+(50+jpegQuality.getProgress())+"%");
+        jpegQuality.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onProgressChanged(SeekBar bar,int n,boolean fromUser){qualityLabel.setText("JPEG quality: "+(50+n)+"%");}public void onStartTrackingTouch(SeekBar bar){}public void onStopTrackingTouch(SeekBar bar){}});
         start=button("Start screen sharing",true);add(session,start,16);start.setOnClickListener(v->{if(CaptureService.running)return;MediaProjectionManager m=getSystemService(MediaProjectionManager.class);Intent consent = Build.VERSION.SDK_INT >= 34
                 ? m.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
                 : m.createScreenCaptureIntent();
@@ -81,5 +89,5 @@ public class MainActivity extends Activity {
     }
     @Override protected void onResume(){super.onResume();handler.removeCallbacks(refresh);handler.post(refresh);}
     @Override protected void onPause(){handler.removeCallbacks(refresh);super.onPause();}
-    @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==100&&result==RESULT_OK&&data!=null){Intent s=new Intent(this,CaptureService.class).putExtra("result",result).putExtra("data",data).putExtra("qualityMode",qualityMode.getSelectedItemPosition());if(Build.VERSION.SDK_INT>=26)startForegroundService(s);else startService(s);}}
+    @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==100&&result==RESULT_OK&&data!=null){getSharedPreferences("quality",MODE_PRIVATE).edit().putInt("mode",qualityMode.getSelectedItemPosition()).putInt("jpeg",50+jpegQuality.getProgress()).apply();Intent s=new Intent(this,CaptureService.class).putExtra("result",result).putExtra("data",data).putExtra("qualityMode",qualityMode.getSelectedItemPosition()).putExtra("jpegQuality",50+jpegQuality.getProgress());if(Build.VERSION.SDK_INT>=26)startForegroundService(s);else startService(s);}}
 }
